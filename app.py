@@ -8,8 +8,8 @@ from ultralytics import YOLO
 import supervision as sv
 
 # --- Page Configuration and Title ---
-st.set_page_config(page_title="Multi-Object Tracking Service (ByteTRACK)", layout="wide")
-st.title("🚗🚶‍♂️ Multi-Object Tracking with ByteTRACK")
+st.set_page_config(page_title="Multi-Object Tracking Service (ByteTrack)", layout="wide")
+st.title("🚗🚶‍♂️ Multi-Object Tracking with ByteTrack")
 st.write("Upload a video and start tracking objects!")
 
 # --- Helper Functions ---
@@ -76,14 +76,15 @@ with st.sidebar:
     class_ids = [k for k, v in COCO_CLASSES.items() if v in target_classes]
     
     # --- Tracking Settings ---
-    st.subheader("Tracking Settings")
-    detection_confidence = st.slider("Detection Confidence", 0.0, 1.0, 0.4, 0.05, help="Lower value detects more objects, but increases false positives.")
-    iou_threshold = st.slider("Non-Maximum Suppression IOU", 0.0, 1.0, 0.5, 0.05, help="Higher value removes more duplicates.")
+    st.subheader("Detection & Tracking Parameters")
+    detection_confidence = st.slider("Detection Confidence", 0.0, 1.0, 0.4, 0.05, help="Lower value detects more objects (potentially noise), higher value is more selective.")
+    iou_threshold = st.slider("Non-Maximum Suppression IOU", 0.0, 1.0, 0.5, 0.05, help="Controls how much overlapping bounding boxes are suppressed.")
     
-    # ByteTrack parameters
-    st.subheader("ByteTrack Settings")
-    track_thresh = st.slider("Track Threshold", 0.0, 1.0, 0.6, 0.05, help="The confidence threshold for tracking. Higher value makes tracking more strict.")
-    match_thresh = st.slider("Match Threshold", 0.0, 1.0, 0.9, 0.05, help="The IOU threshold for matching tracked objects to new detections.")
+    # ByteTrack parameters with corrected names
+    st.subheader("ByteTrack Specific Settings")
+    track_activation_threshold = st.slider("Track Activation Threshold", 0.0, 1.0, 0.6, 0.05, help="Minimum confidence for a new detection to become a new track.")
+    minimum_matching_threshold = st.slider("Matching Threshold", 0.0, 1.0, 0.9, 0.05, help="IOU threshold for matching a new detection with an existing track.")
+    lost_track_buffer = st.slider("Lost Track Buffer (frames)", 1, 300, 100, 1, help="Number of frames a track can be 'lost' before being removed. Increase this for better handling of occlusions.")
     
     st.subheader("Video Processing")
     resize_factor = st.slider("Video Resize Factor", 0.1, 1.0, 0.5, 0.1, help="Reduces video size for faster processing. Bounding boxes are scaled back to original size.")
@@ -179,11 +180,16 @@ if uploaded_file is not None:
             
         tracker = sv.ByteTrack(
             frame_rate=fps, 
-            track_activation_threshold=track_thresh, 
-            minimum_matching_threshold=match_thresh
+            track_activation_threshold=track_activation_threshold, 
+            minimum_matching_threshold=minimum_matching_threshold,
+            lost_track_buffer=lost_track_buffer
         )
         box_annotator = sv.BoxAnnotator()
         label_annotator = sv.LabelAnnotator()
+
+        long_term_lost_tracks = {}
+        last_known_bboxes = {}
+        last_known_class_ids = {}
 
         start_time = time.time()
         
@@ -202,8 +208,73 @@ if uploaded_file is not None:
             
             detections = sv.Detections.from_ultralytics(results)
             
+            if detections.tracker_id is not None:
+                for i in range(len(detections.tracker_id)):
+                    track_id = detections.tracker_id[i]
+                    if track_id is not None:
+                        last_known_bboxes[track_id] = detections.xyxy[i]
+                        last_known_class_ids[track_id] = detections.class_id[i]
+
             tracked_detections = tracker.update_with_detections(detections)
+
+            current_track_ids = set(tracked_detections.tracker_id)
+            for track_id, last_bbox in list(last_known_bboxes.items()):
+                if track_id not in current_track_ids and track_id not in long_term_lost_tracks:
+                    long_term_lost_tracks[track_id] = {
+                        'last_bbox': last_bbox,
+                        'frame_count': 0,
+                        'class_id': last_known_class_ids[track_id]
+                    }
+
+            keys_to_delete_from_lost = []
+            for lost_id, data in long_term_lost_tracks.items():
+                if lost_id in current_track_ids:
+                    keys_to_delete_from_lost.append(lost_id)
+                else:
+                    long_term_lost_tracks[lost_id]['frame_count'] += 1
+                    if long_term_lost_tracks[lost_id]['frame_count'] > lost_track_buffer:
+                        keys_to_delete_from_lost.append(lost_id)
+
+            for key in keys_to_delete_from_lost:
+                if key in long_term_lost_tracks:
+                    del long_term_lost_tracks[key]
+                
+            detections_to_recover = []
+            untracked_detections_mask = np.ones(len(detections), dtype=bool)
+            if tracked_detections.tracker_id is not None:
+                for i in range(len(tracked_detections.tracker_id)):
+                    if tracked_detections.tracker_id[i] is not None:
+                        untracked_detections_mask[i] = False
             
+            recovered_detections_list = []
+            
+            for lost_id, data in list(long_term_lost_tracks.items()):
+                best_iou = 0
+                best_match_idx = -1
+                
+                for i in range(len(detections)):
+                    if untracked_detections_mask[i] and detections.class_id[i] == data['class_id']:
+                        iou = sv.box_iou_batch(
+                            np.array([data['last_bbox']]),
+                            np.array([detections.xyxy[i]])
+                        )
+                        
+                        if iou[0][0] > best_iou:
+                            best_iou = iou[0][0]
+                            best_match_idx = i
+
+                if best_iou > 0.5:
+                    recovered_detection = detections[best_match_idx]
+                    recovered_detection.tracker_id = np.array([lost_id])
+                    recovered_detections_list.append(recovered_detection)
+                    untracked_detections_mask[best_match_idx] = False
+                    
+                    del long_term_lost_tracks[lost_id]
+
+            if recovered_detections_list:
+                recovered_detections = sv.Detections.merge(recovered_detections_list)
+                tracked_detections = sv.Detections.merge([tracked_detections, recovered_detections])
+
             tracked_detections.xyxy = tracked_detections.xyxy * np.array([original_width / resized_width, original_height / resized_height, original_width / resized_width, original_height / resized_height])
 
             labels = [
@@ -237,14 +308,17 @@ if uploaded_file is not None:
             with open(temp_output_path, "rb") as f:
                 st.video(f.read(), format='video/mp4')
             st.success(f"Processing finished in {processing_time:.2f} seconds!")
-            try:
-                if 'cap' in locals() and cap.isOpened():
-                    cap.release()
-                if os.path.exists(temp_video_path):
-                    time.sleep(0.5) 
-                    os.remove(temp_video_path)
-            except PermissionError as e:
-                st.warning(f"Could not remove temporary file: {e}. It will be removed on the next restart.")
+            
+            for _ in range(5):  
+                try:
+                    if os.path.exists(temp_video_path):
+                        os.remove(temp_video_path)
+                        st.info("Temporary video file was successfully removed.")
+                        break
+                except PermissionError:
+                    time.sleep(1.0) 
+            else:
+                st.warning(f"Could not remove temporary file: PermissionError. It will be removed on the next restart.")
         else:
             st.error("Error: Processed video file was not created successfully.")
             if os.path.exists(temp_video_path):
