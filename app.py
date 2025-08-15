@@ -52,15 +52,12 @@ with st.sidebar:
     st.header("Settings")
     
     available_models = get_available_models()
-    if available_models:
-        model_name = st.selectbox(
-            "Choose a YOLO model",
-            available_models,
-            help="yolov8x.pt is generally more accurate but slower. yolov8n.pt is faster but less accurate. For better detection, try yolov8x.pt."
-        )
-    else:
-        st.error("No models available. Please add a .pt file to the 'models' folder.")
-        st.stop()
+    model_name = st.selectbox(
+        "Choose a YOLO model",
+        available_models,
+        help="yolov8x.pt is generally more accurate but slower. yolov8n.pt is faster but less accurate. For better detection, try yolov8x.pt.",
+        disabled=st.session_state.get('run_tracking', False)
+    )
     
     st.subheader("Processing Mode")
     processing_mode = st.radio(
@@ -69,11 +66,12 @@ with st.sidebar:
         help="""
         **Save and Download**: The entire video is processed and saved as a file. After processing, you can download the video and navigate freely (rewind, fast-forward).
         **Live Stream**: The video is processed frame by frame and displayed in real-time. This mode is faster for viewing but has no video player controls.
-        """
+        """,
+        disabled=st.session_state.get('run_tracking', False)
     )
     st.info("⚠️ In Live Stream mode, video controls are not available.")
     
-    use_cuda = st.checkbox("Use CUDA (if available)", value=True)
+    use_cuda = st.checkbox("Use CUDA (if available)", value=True, disabled=st.session_state.get('run_tracking', False))
     device = "cuda" if use_cuda and torch.cuda.is_available() else "cpu"
     if device == "cuda":
         st.info("CUDA is available! Using GPU for faster processing.")
@@ -83,23 +81,24 @@ with st.sidebar:
     target_classes = st.multiselect(
         "Select objects to track",
         options=list(COCO_CLASSES.values()),
-        default=["person", "car"]
+        default=["person", "car"],
+        disabled=st.session_state.get('run_tracking', False)
     )
     
     class_ids = [k for k, v in COCO_CLASSES.items() if v in target_classes]
     
     # --- Tracking Settings ---
     st.subheader("Detection & Tracking Parameters")
-    detection_confidence = st.slider("Detection Confidence", 0.0, 1.0, 0.4, 0.05, help="Lower value detects more objects (potentially noise), higher value is more selective.")
-    iou_threshold = st.slider("Non-Maximum Suppression IOU", 0.0, 1.0, 0.5, 0.05, help="Controls how much overlapping bounding boxes are suppressed.")
+    detection_confidence = st.slider("Detection Confidence", 0.0, 1.0, 0.4, 0.05, help="Lower value detects more objects (potentially noise), higher value is more selective.", disabled=st.session_state.get('run_tracking', False))
+    iou_threshold = st.slider("Non-Maximum Suppression IOU", 0.0, 1.0, 0.5, 0.05, help="Controls how much overlapping bounding boxes are suppressed.", disabled=st.session_state.get('run_tracking', False))
     
     st.subheader("ByteTrack Specific Settings")
-    track_activation_threshold = st.slider("Track Activation Threshold", 0.0, 1.0, 0.6, 0.05, help="Minimum confidence for a new detection to become a new track.")
-    minimum_matching_threshold = st.slider("Matching Threshold", 0.0, 1.0, 0.9, 0.05, help="IOU threshold for matching a new detection with an existing track.")
-    lost_track_buffer = st.slider("Lost Track Buffer (frames)", 1, 300, 100, 1, help="Number of frames a track can be 'lost' before being removed. Increase this for better handling of occlusions.")
+    track_activation_threshold = st.slider("Track Activation Threshold", 0.0, 1.0, 0.6, 0.05, help="Minimum confidence for a new detection to become a new track.", disabled=st.session_state.get('run_tracking', False))
+    minimum_matching_threshold = st.slider("Matching Threshold", 0.0, 1.0, 0.9, 0.05, help="IOU threshold for matching a new detection with an existing track.", disabled=st.session_state.get('run_tracking', False))
+    lost_track_buffer = st.slider("Lost Track Buffer (frames)", 1, 300, 100, 1, help="Number of frames a track can be 'lost' before being removed. Increase this for better handling of occlusions.", disabled=st.session_state.get('run_tracking', False))
     
     st.subheader("Video Processing")
-    resize_factor = st.slider("Video Resize Factor", 0.1, 1.0, 0.5, 0.1, help="Reduces video size for faster processing. Bounding boxes are scaled back to original size.")
+    resize_factor = st.slider("Video Resize Factor", 0.1, 1.0, 0.5, 0.1, help="Reduces video size for faster processing. Bounding boxes are scaled back to original size.", disabled=st.session_state.get('run_tracking', False))
 
 # --- Main Application Logic ---
 st.header("Video Upload and Processing")
@@ -153,6 +152,11 @@ def load_model(model_path, device_name):
     return YOLO(model_path).to(device_name)
 
 if st.session_state.run_tracking:
+    if uploaded_file is None:
+        st.error("Processing stopped: The uploaded video file was removed.")
+        st.session_state.run_tracking = False
+        st.stop()
+    
     with st.spinner(f"Loading {model_name}..."):
         model_full_path = os.path.join("models", model_name)
         model = load_model(model_full_path, device)
@@ -203,7 +207,6 @@ if st.session_state.run_tracking:
             st.stop()
     
     if processing_mode == "Live Stream":
-        st.info("Starting live stream...")
         video_placeholder = st.empty()
 
     frame_count = 0
