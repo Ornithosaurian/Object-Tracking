@@ -6,6 +6,7 @@ import os
 import time
 from ultralytics import YOLO
 import supervision as sv
+import tempfile
 
 # --- Page Configuration and Title ---
 st.set_page_config(page_title="Multi-Object Tracking Service (ByteTrack)", layout="wide")
@@ -80,7 +81,6 @@ with st.sidebar:
     detection_confidence = st.slider("Detection Confidence", 0.0, 1.0, 0.4, 0.05, help="Lower value detects more objects (potentially noise), higher value is more selective.")
     iou_threshold = st.slider("Non-Maximum Suppression IOU", 0.0, 1.0, 0.5, 0.05, help="Controls how much overlapping bounding boxes are suppressed.")
     
-    # ByteTrack parameters with corrected names
     st.subheader("ByteTrack Specific Settings")
     track_activation_threshold = st.slider("Track Activation Threshold", 0.0, 1.0, 0.6, 0.05, help="Minimum confidence for a new detection to become a new track.")
     minimum_matching_threshold = st.slider("Matching Threshold", 0.0, 1.0, 0.9, 0.05, help="IOU threshold for matching a new detection with an existing track.")
@@ -94,7 +94,9 @@ st.header("Video Upload and Processing")
 
 uploaded_file = st.file_uploader("Upload a video file", type=["mp4", "mov"])
 
-if uploaded_file is not None:
+if uploaded_file is None:
+    st.info("Upload a video and click 'Start Tracking' to begin.")
+else:
     if "uploaded_file_bytes" not in st.session_state:
         st.session_state.uploaded_file_bytes = None
     if "processed_video_path" not in st.session_state:
@@ -115,21 +117,28 @@ if uploaded_file is not None:
         st.session_state.run_tracking = True
         st.session_state.processed_video_path = None
 
-    col1, col2 = st.columns(2)
+    col1, col2 = st.columns([1, 2])
     with col1:
         st.button("Start Tracking", on_click=set_run_tracking)
-    with col2:
-        if st.session_state.processed_video_path and os.path.exists(st.session_state.processed_video_path):
-            try:
-                st.subheader("Results")
-                with open(st.session_state.processed_video_path, "rb") as f:
-                    st.video(f.read(), format='video/mp4')
-                st.success("Previous results are displayed. Click 'Start Tracking' to re-run.")
-            except FileNotFoundError:
-                st.error("Processed video not found. Please re-run the tracking.")
-                st.session_state.processed_video_path = None
-        else:
-            st.info("Upload a video and click 'Start Tracking' to begin.")
+
+    if st.session_state.processed_video_path and os.path.exists(st.session_state.processed_video_path):
+        st.subheader("Results")
+        try:
+            with open(st.session_state.processed_video_path, "rb") as f:
+                video_bytes = f.read()
+            st.video(video_bytes, format='video/mp4')
+            st.success("Previous results are displayed.")
+
+            st.download_button(
+                label="📥 Download Processed Video",
+                data=video_bytes,
+                file_name=os.path.basename(st.session_state.processed_video_path),
+                mime="video/mp4",
+                help="Click to download the video with tracking annotations."
+            )
+        except FileNotFoundError:
+            st.error("Processed video not found. Please re-run the tracking.")
+            st.session_state.processed_video_path = None
 
     @st.cache_resource
     def load_model(model_path, device_name):
@@ -143,9 +152,9 @@ if uploaded_file is not None:
         
         st.info("Processing video...")
         
-        temp_dir = "temp"
-        os.makedirs(temp_dir, exist_ok=True)
-        temp_video_path = os.path.join(temp_dir, uploaded_file.name)
+        unique_id = int(time.time())
+        temp_video_path = os.path.join(tempfile.gettempdir(), f"input_{unique_id}_{os.path.basename(uploaded_file.name)}")
+        temp_output_path = os.path.join(tempfile.gettempdir(), f"output_{unique_id}_{os.path.basename(uploaded_file.name)}")
         
         with open(temp_video_path, "wb") as f:
             f.write(st.session_state.uploaded_file_bytes)
@@ -158,10 +167,6 @@ if uploaded_file is not None:
 
         resized_width = int(original_width * resize_factor)
         resized_height = int(original_height * resize_factor)
-        
-        results_dir = "results"
-        os.makedirs(results_dir, exist_ok=True)
-        temp_output_path = os.path.join(results_dir, f"output_{int(time.time())}_{uploaded_file.name}")
         
         fourcc = cv2.VideoWriter_fourcc(*'avc1')
         out = cv2.VideoWriter(temp_output_path, fourcc, fps, (original_width, original_height))
@@ -308,17 +313,21 @@ if uploaded_file is not None:
             with open(temp_output_path, "rb") as f:
                 st.video(f.read(), format='video/mp4')
             st.success(f"Processing finished in {processing_time:.2f} seconds!")
-            
-            for _ in range(5):  
-                try:
-                    if os.path.exists(temp_video_path):
-                        os.remove(temp_video_path)
-                        st.info("Temporary video file was successfully removed.")
-                        break
-                except PermissionError:
-                    time.sleep(1.0) 
-            else:
-                st.warning(f"Could not remove temporary file: PermissionError. It will be removed on the next restart.")
+
+            try:
+                os.remove(temp_video_path)
+                st.info("Temporary input file was successfully removed.")
+            except (FileNotFoundError, PermissionError) as e:
+                st.warning(f"Could not remove temporary input file: {e}. It will be removed later.")
+
+            with open(temp_output_path, "rb") as f:
+                st.download_button(
+                    label="📥 Download Processed Video",
+                    data=f.read(),
+                    file_name=os.path.basename(temp_output_path),
+                    mime="video/mp4",
+                    help="Click to download the video with tracking annotations."
+                )
         else:
             st.error("Error: Processed video file was not created successfully.")
             if os.path.exists(temp_video_path):
