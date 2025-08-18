@@ -1,0 +1,203 @@
+import streamlit as st
+import cv2
+import numpy as np
+import os
+import time
+from ultralytics import YOLO
+import supervision as sv
+import tempfile
+import io
+from coco_classes import COCO_CLASSES
+
+@st.cache_resource
+def load_model(model_path, device_name):
+    return YOLO(model_path).to(device_name)
+
+def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_confidence, iou_threshold, track_activation_threshold, minimum_matching_threshold, lost_track_buffer, resize_factor, processing_mode):
+    if uploaded_file_bytes is None:
+        st.error("Processing stopped: The uploaded video file was removed.")
+        st.session_state.run_tracking = False
+        return
+
+    with st.spinner(f"Loading {model_name}..."):
+        model_full_path = os.path.join("models", model_name)
+        model = load_model(model_full_path, device)
+    st.success("Model loaded successfully!")
+    
+    unique_id = int(time.time())
+    temp_video_path = os.path.join(tempfile.gettempdir(), f"input_{unique_id}_{os.path.basename(uploaded_file_bytes.name)}")
+    
+    with open(temp_video_path, "wb") as f:
+        f.write(uploaded_file_bytes.getvalue())
+    
+    cap = cv2.VideoCapture(temp_video_path)
+    if not cap.isOpened():
+        st.error("Error: Could not open video file.")
+        os.remove(temp_video_path)
+        st.session_state.run_tracking = False
+        return
+
+    original_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = int(cap.get(cv2.CAP_PROP_FPS))
+
+    resized_width = int(original_width * resize_factor)
+    resized_height = int(original_height * resize_factor)
+    
+    tracker = sv.ByteTrack(
+        frame_rate=fps, 
+        track_activation_threshold=track_activation_threshold, 
+        minimum_matching_threshold=minimum_matching_threshold,
+        lost_track_buffer=lost_track_buffer
+    )
+    box_annotator = sv.BoxAnnotator()
+    label_annotator = sv.LabelAnnotator()
+
+    long_term_lost_tracks = {}
+    last_known_bboxes = {}
+    last_known_class_ids = {}
+
+    start_time = time.time()
+    
+    progress_bar_placeholder = None
+    output_path = None
+    if processing_mode == "Save and Download":
+        progress_bar_placeholder = st.empty()
+        progress_bar = progress_bar_placeholder.progress(0.0, text="Processing frames...")
+        output_path = os.path.join(tempfile.gettempdir(), f"output_{unique_id}_{os.path.basename(uploaded_file_bytes.name)}")
+        fourcc = cv2.VideoWriter_fourcc(*'avc1')
+        out = cv2.VideoWriter(output_path, fourcc, fps, (original_width, original_height))
+        if not out.isOpened():
+            st.error("Error: Could not initialize VideoWriter. Please ensure the OpenH264 library is installed and available.")
+            cap.release()
+            os.remove(temp_video_path)
+            st.session_state.run_tracking = False
+            return
+    
+    if processing_mode == "Live Stream":
+        video_placeholder = st.empty()
+
+    frame_count = 0
+    while cap.isOpened():
+        ret, frame = cap.read()
+        if not ret:
+            break
+        
+        resized_frame = cv2.resize(frame, (resized_width, resized_height), interpolation=cv2.INTER_AREA)
+        results = model(resized_frame, conf=detection_confidence, iou=iou_threshold, classes=class_ids, verbose=False)[0]
+        detections = sv.Detections.from_ultralytics(results)
+        
+        if detections.tracker_id is not None:
+            for i in range(len(detections.tracker_id)):
+                track_id = detections.tracker_id[i]
+                if track_id is not None:
+                    last_known_bboxes[track_id] = detections.xyxy[i]
+                    last_known_class_ids[track_id] = detections.class_id[i]
+        
+        tracked_detections = tracker.update_with_detections(detections)
+        
+        current_track_ids = set(tracked_detections.tracker_id)
+        for track_id, last_bbox in list(last_known_bboxes.items()):
+            if track_id not in current_track_ids and track_id not in long_term_lost_tracks:
+                long_term_lost_tracks[track_id] = {'last_bbox': last_bbox, 'frame_count': 0, 'class_id': last_known_class_ids[track_id]}
+        
+        keys_to_delete_from_lost = []
+        for lost_id, data in long_term_lost_tracks.items():
+            if lost_id in current_track_ids:
+                keys_to_delete_from_lost.append(lost_id)
+            else:
+                long_term_lost_tracks[lost_id]['frame_count'] += 1
+                if long_term_lost_tracks[lost_id]['frame_count'] > lost_track_buffer:
+                    keys_to_delete_from_lost.append(lost_id)
+        
+        for key in keys_to_delete_from_lost:
+            if key in long_term_lost_tracks:
+                del long_term_lost_tracks[key]
+        
+        untracked_detections_mask = np.ones(len(detections), dtype=bool)
+        if tracked_detections.tracker_id is not None:
+            for i in range(len(tracked_detections.tracker_id)):
+                if tracked_detections.tracker_id[i] is not None:
+                    untracked_detections_mask[i] = False
+        
+        recovered_detections_list = []
+        for lost_id, data in list(long_term_lost_tracks.items()):
+            best_iou = 0
+            best_match_idx = -1
+            for i in range(len(detections)):
+                if untracked_detections_mask[i] and detections.class_id[i] == data['class_id']:
+                    iou = sv.box_iou_batch(np.array([data['last_bbox']]), np.array([detections.xyxy[i]]))
+                    if iou[0][0] > best_iou:
+                        best_iou = iou[0][0]
+                        best_match_idx = i
+            if best_iou > 0.5:
+                recovered_detection = detections[best_match_idx]
+                recovered_detection.tracker_id = np.array([lost_id])
+                recovered_detections_list.append(recovered_detection)
+                untracked_detections_mask[best_match_idx] = False
+                del long_term_lost_tracks[lost_id]
+        
+        if recovered_detections_list:
+            recovered_detections = sv.Detections.merge(recovered_detections_list)
+            tracked_detections = sv.Detections.merge([tracked_detections, recovered_detections])
+
+        tracked_detections.xyxy = tracked_detections.xyxy * np.array([original_width / resized_width, original_height / resized_height, original_width / resized_width, original_height / resized_height])
+
+        labels = [
+            f"ID: {track_id} {COCO_CLASSES.get(class_id, 'Unknown')}"
+            for track_id, class_id in zip(tracked_detections.tracker_id, tracked_detections.class_id)
+        ]
+        
+        annotated_frame = box_annotator.annotate(scene=frame.copy(), detections=tracked_detections)
+        annotated_frame = label_annotator.annotate(scene=annotated_frame, detections=tracked_detections, labels=labels)
+        
+        if processing_mode == "Save and Download":
+            out.write(annotated_frame)
+            if total_frames > 0:
+                frame_count += 1
+                progress = frame_count / total_frames
+                progress_bar.progress(progress, text=f"Processing frames... {frame_count}/{total_frames} ({progress*100:.1f}%)")
+        
+        elif processing_mode == "Live Stream":
+            _, buffer = cv2.imencode('.jpeg', annotated_frame)
+            video_bytes_io = io.BytesIO(buffer.tobytes())
+            video_placeholder.image(video_bytes_io, channels="BGR", use_container_width=True)
+
+    cap.release()
+    if processing_mode == "Save and Download":
+        out.release()
+        if progress_bar_placeholder:
+            progress_bar_placeholder.empty()
+
+    end_time = time.time()
+    processing_time = end_time - start_time
+    
+    try:
+        os.remove(temp_video_path)
+    except Exception as e:
+        st.warning(f"Could not remove temporary input file: {e}")
+
+    st.session_state.run_tracking = False
+
+    st.subheader("Processing complete!")
+    if processing_mode == "Save and Download":
+        st.success(f"Processing finished in {processing_time:.2f} seconds!")
+        st.session_state.processed_video_path = output_path
+        if os.path.exists(output_path):
+            with open(output_path, "rb") as f:
+                st.video(f.read(), format='video/mp4')
+            st.download_button(
+                label="📥 Download Processed Video",
+                data=open(output_path, "rb").read(),
+                file_name=os.path.basename(output_path),
+                mime="video/mp4",
+                help="Click to download the video with tracking annotations."
+            )
+            try:
+                os.remove(output_path)
+            except Exception as e:
+                st.warning(f"Could not remove temporary output file: {e}")
+    
+    elif processing_mode == "Live Stream":
+        st.success(f"Live stream finished in {processing_time:.2f} seconds!")
