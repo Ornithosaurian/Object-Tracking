@@ -1,8 +1,0 @@
-tracker_type: deepsort
-reid_model: osnet_x0_25_msmt17
-reid_model_path: weights/osnet_x0_25_msmt17.pt
-reid_embed_dim: 128
-max_age: 60
-n_init: 3
-max_iou_distance: 0.2
-with_reid: true

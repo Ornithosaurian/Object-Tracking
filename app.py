@@ -21,6 +21,9 @@ def set_run_tracking():
     st.session_state.run_tracking = True
     st.session_state.processed_video_path = None
 
+def set_stop_tracking():
+    st.session_state.run_tracking = False
+
 # --- UI elements in sidebar ---
 with st.sidebar:
     (model_name, processing_mode, device, class_ids, 
@@ -43,6 +46,8 @@ else:
     if not st.session_state.run_tracking:
         st.video(st.session_state.uploaded_file_bytes, format='video/mp4')
         st.button("Start Tracking", on_click=set_run_tracking)
+    else:
+        st.button("⏹️ Stop", on_click=set_stop_tracking)
     
     if processing_mode == "Save and Download" and st.session_state.processed_video_path and os.path.exists(st.session_state.processed_video_path):
         st.subheader("Results")

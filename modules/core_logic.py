@@ -8,10 +8,32 @@ import supervision as sv
 import tempfile
 import io
 from coco_classes import COCO_CLASSES
-
+import subprocess  
 @st.cache_resource
 def load_model(model_path, device_name):
     return YOLO(model_path).to(device_name)
+
+def start_ffmpeg_process(output_path, fps, width, height):
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "bgr24",
+        "-s", f"{width}x{height}",
+        "-r", str(fps),
+        "-i", "-",
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        output_path
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    except FileNotFoundError:
+        return None
+    return proc
 
 def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_confidence, iou_threshold, track_activation_threshold, minimum_matching_threshold, lost_track_buffer, resize_factor, processing_mode):
     if uploaded_file_bytes is None:
@@ -40,7 +62,13 @@ def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_
     original_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = int(cap.get(cv2.CAP_PROP_FPS))
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    try:
+        fps = float(fps)
+        if fps <= 0 or np.isnan(fps):
+            fps = 30.0
+    except:
+        fps = 30.0
 
     resized_width = int(original_width * resize_factor)
     resized_height = int(original_height * resize_factor)
@@ -62,26 +90,37 @@ def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_
     
     progress_bar_placeholder = None
     output_path = None
+    ffmpeg_proc = None
+    is_fully_processed = False
+    
     if processing_mode == "Save and Download":
         progress_bar_placeholder = st.empty()
         progress_bar = progress_bar_placeholder.progress(0.0, text="Processing frames...")
-        output_path = os.path.join(tempfile.gettempdir(), f"output_{unique_id}_{os.path.basename(uploaded_file_bytes.name)}")
-        fourcc = cv2.VideoWriter_fourcc(*'avc1')
-        out = cv2.VideoWriter(output_path, fourcc, fps, (original_width, original_height))
-        if not out.isOpened():
-            st.error("Error: Could not initialize VideoWriter. Please ensure the OpenH264 library is installed and available.")
+
+        results_dir = "/app/results"
+        if not os.path.exists(results_dir):
+            os.makedirs(results_dir, exist_ok=True)
+        output_path = os.path.join(results_dir, f"output_{unique_id}.mp4")
+
+        ffmpeg_proc = start_ffmpeg_process(output_path, fps, original_width, original_height)
+        if ffmpeg_proc is None:
+            st.error("Error: ffmpeg not found in container or cannot be started. Please make sure ffmpeg is installed and supports libx264.")
             cap.release()
-            os.remove(temp_video_path)
+            try:
+                os.remove(temp_video_path)
+            except:
+                pass
             st.session_state.run_tracking = False
             return
-    
+
     if processing_mode == "Live Stream":
         video_placeholder = st.empty()
 
     frame_count = 0
-    while cap.isOpened():
+    while st.session_state.run_tracking and cap.isOpened():
         ret, frame = cap.read()
         if not ret:
+            is_fully_processed = True
             break
         
         resized_frame = cv2.resize(frame, (resized_width, resized_height), interpolation=cv2.INTER_AREA)
@@ -153,7 +192,12 @@ def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_
         annotated_frame = label_annotator.annotate(scene=annotated_frame, detections=tracked_detections, labels=labels)
         
         if processing_mode == "Save and Download":
-            out.write(annotated_frame)
+            try:
+                send_frame = np.ascontiguousarray(annotated_frame, dtype=np.uint8)
+                ffmpeg_proc.stdin.write(send_frame.tobytes())
+            except Exception as e:
+                st.error(f"Error while writing frame to ffmpeg stdin: {e}")
+                break
             if total_frames > 0:
                 frame_count += 1
                 progress = frame_count / total_frames
@@ -165,26 +209,31 @@ def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_
             video_placeholder.image(video_bytes_io, channels="BGR", use_container_width=True)
 
     cap.release()
-    if processing_mode == "Save and Download":
-        out.release()
-        if progress_bar_placeholder:
-            progress_bar_placeholder.empty()
-
-    end_time = time.time()
-    processing_time = end_time - start_time
-    
     try:
         os.remove(temp_video_path)
     except Exception as e:
         st.warning(f"Could not remove temporary input file: {e}")
 
+    if processing_mode == "Save and Download":
+        try:
+            if ffmpeg_proc and ffmpeg_proc.poll() is None:
+                ffmpeg_proc.stdin.close()
+                ffmpeg_proc.communicate()
+            if progress_bar_placeholder:
+                progress_bar_placeholder.empty()
+
+        except Exception as e:
+            st.warning(f"ffmpeg process termination warning: {e}")
+        
+    end_time = time.time()
+    processing_time = end_time - start_time
     st.session_state.run_tracking = False
 
     st.subheader("Processing complete!")
     if processing_mode == "Save and Download":
-        st.success(f"Processing finished in {processing_time:.2f} seconds!")
-        st.session_state.processed_video_path = output_path
-        if os.path.exists(output_path):
+        if is_fully_processed and output_path and os.path.exists(output_path):
+            st.success(f"Processing finished in {processing_time:.2f} seconds!")
+            st.session_state.processed_video_path = output_path
             with open(output_path, "rb") as f:
                 st.video(f.read(), format='video/mp4')
             st.download_button(
@@ -194,10 +243,13 @@ def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_
                 mime="video/mp4",
                 help="Click to download the video with tracking annotations."
             )
-            try:
-                os.remove(output_path)
-            except Exception as e:
-                st.warning(f"Could not remove temporary output file: {e}")
+        else:
+            st.warning("Video processing was interrupted. The file was not saved.")
+            if output_path and os.path.exists(output_path):
+                try:
+                    os.remove(output_path)
+                except Exception as e:
+                    st.warning(f"Could not remove temporary output file: {e}")
     
     elif processing_mode == "Live Stream":
         st.success(f"Live stream finished in {processing_time:.2f} seconds!")
