@@ -8,7 +8,9 @@ import supervision as sv
 import tempfile
 import io
 from coco_classes import COCO_CLASSES
-import subprocess  
+import subprocess 
+from .youtube_utils import is_youtube_live, download_youtube_video, get_stream_url
+
 @st.cache_resource
 def load_model(model_path, device_name):
     return YOLO(model_path).to(device_name)
@@ -35,9 +37,9 @@ def start_ffmpeg_process(output_path, fps, width, height):
         return None
     return proc
 
-def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_confidence, iou_threshold, track_activation_threshold, minimum_matching_threshold, lost_track_buffer, resize_factor, processing_mode):
-    if uploaded_file_bytes is None:
-        st.error("Processing stopped: The uploaded video file was removed.")
+def process_video(video_source, model_name, device, class_ids, detection_confidence, iou_threshold, track_activation_threshold, minimum_matching_threshold, lost_track_buffer, resize_factor, processing_mode, source_type):
+    if not video_source:
+        st.error("Processing stopped: No video source provided.")
         st.session_state.run_tracking = False
         return
 
@@ -46,16 +48,61 @@ def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_
         model = load_model(model_full_path, device)
     st.success("Model loaded successfully!")
     
-    unique_id = int(time.time())
-    temp_video_path = os.path.join(tempfile.gettempdir(), f"input_{unique_id}_{os.path.basename(uploaded_file_bytes.name)}")
+    cap = None
+    temp_video_path = None
+    is_live_stream = False
+
+    if source_type == "file":
+        unique_id = int(time.time())
+        temp_video_path = os.path.join(tempfile.gettempdir(), f"input_{unique_id}.mp4")
+        with open(temp_video_path, "wb") as f:
+            f.write(video_source.getvalue())
+        cap = cv2.VideoCapture(temp_video_path)
     
-    with open(temp_video_path, "wb") as f:
-        f.write(uploaded_file_bytes.getvalue())
-    
-    cap = cv2.VideoCapture(temp_video_path)
-    if not cap.isOpened():
-        st.error("Error: Could not open video file.")
-        os.remove(temp_video_path)
+    elif source_type == "youtube":
+        is_live_stream = is_youtube_live(video_source)
+
+        if is_live_stream:
+            st.info("Detected YouTube live stream — attempting to open stream URL...")
+            stream_url = get_stream_url(video_source)
+            if not stream_url:
+                st.error("Could not resolve a playable stream URL for this YouTube live. Try a different stream or check network/geo restrictions.")
+                st.session_state.run_tracking = False
+                return
+            cap = cv2.VideoCapture(stream_url)
+
+        else:
+            if processing_mode == "Save and Download":
+                st.info("Downloading YouTube video for processing...")
+                temp_video_path = os.path.join(tempfile.gettempdir(), f"yt_download_{int(time.time())}.mp4")
+                ok = download_youtube_video(video_source, temp_video_path)
+                if not ok:
+                    st.error("Could not download YouTube video. This may be due to content restrictions, live-only URLs, or network issues.")
+                    st.session_state.run_tracking = False
+                    return
+                cap = cv2.VideoCapture(temp_video_path)
+
+            elif processing_mode == "Live Stream":
+                st.info("Downloading YouTube video to stream as 'live' (processing as it arrives)...")
+                temp_video_path = os.path.join(tempfile.gettempdir(), f"yt_download_{int(time.time())}.mp4")
+                ok = download_youtube_video(video_source, temp_video_path)
+                if not ok:
+                    st.error("Could not download YouTube video for live-mode processing.")
+                    st.session_state.run_tracking = False
+                    return
+                cap = cv2.VideoCapture(temp_video_path)
+            else:
+                st.error("Unsupported processing mode for YouTube VOD.")
+                st.session_state.run_tracking = False
+                return
+
+    if not cap or not cap.isOpened():
+        st.error("Error: Could not open video source.")
+        if temp_video_path and os.path.exists(temp_video_path):
+            try:
+                os.remove(temp_video_path)
+            except Exception:
+                pass
         st.session_state.run_tracking = False
         return
 
@@ -100,26 +147,27 @@ def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_
         results_dir = "/app/results"
         if not os.path.exists(results_dir):
             os.makedirs(results_dir, exist_ok=True)
-        output_path = os.path.join(results_dir, f"output_{unique_id}.mp4")
+        output_path = os.path.join(results_dir, f"output_{int(time.time())}.mp4")
 
         ffmpeg_proc = start_ffmpeg_process(output_path, fps, original_width, original_height)
         if ffmpeg_proc is None:
             st.error("Error: ffmpeg not found in container or cannot be started. Please make sure ffmpeg is installed and supports libx264.")
             cap.release()
-            try:
+            if temp_video_path and os.path.exists(temp_video_path):
                 os.remove(temp_video_path)
-            except:
-                pass
             st.session_state.run_tracking = False
             return
 
     if processing_mode == "Live Stream":
         video_placeholder = st.empty()
-
+    
     frame_count = 0
     while st.session_state.run_tracking and cap.isOpened():
         ret, frame = cap.read()
         if not ret:
+            if is_live_stream:
+                time.sleep(1.0)
+                continue
             is_fully_processed = True
             break
         
@@ -209,10 +257,11 @@ def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_
             video_placeholder.image(video_bytes_io, channels="BGR", use_container_width=True)
 
     cap.release()
-    try:
-        os.remove(temp_video_path)
-    except Exception as e:
-        st.warning(f"Could not remove temporary input file: {e}")
+    if temp_video_path and os.path.exists(temp_video_path):
+        try:
+            os.remove(temp_video_path)
+        except Exception as e:
+            st.warning(f"Could not remove temporary input file: {e}")
 
     if processing_mode == "Save and Download":
         try:
@@ -228,28 +277,9 @@ def process_video(uploaded_file_bytes, model_name, device, class_ids, detection_
     end_time = time.time()
     processing_time = end_time - start_time
     st.session_state.run_tracking = False
-
-    st.subheader("Processing complete!")
+    
     if processing_mode == "Save and Download":
         if is_fully_processed and output_path and os.path.exists(output_path):
-            st.success(f"Processing finished in {processing_time:.2f} seconds!")
             st.session_state.processed_video_path = output_path
-            with open(output_path, "rb") as f:
-                st.video(f.read(), format='video/mp4')
-            st.download_button(
-                label="📥 Download Processed Video",
-                data=open(output_path, "rb").read(),
-                file_name=os.path.basename(output_path),
-                mime="video/mp4",
-                help="Click to download the video with tracking annotations."
-            )
-        else:
-            st.warning("Video processing was interrupted. The file was not saved.")
-            if output_path and os.path.exists(output_path):
-                try:
-                    os.remove(output_path)
-                except Exception as e:
-                    st.warning(f"Could not remove temporary output file: {e}")
     
-    elif processing_mode == "Live Stream":
-        st.success(f"Live stream finished in {processing_time:.2f} seconds!")
+    st.success(f"Processing finished in {processing_time:.2f} seconds!")

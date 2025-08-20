@@ -3,3 +3,5 @@ opencv-contrib-python
 numpy
 ultralytics
 supervision
+yt-dlp
+pytubefix
