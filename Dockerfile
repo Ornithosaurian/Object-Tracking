@@ -28,7 +28,9 @@ COPY libopenh264-1.8.0-linux64.4.so /usr/lib/x86_64-linux-gnu/libopenh264.so.6
 
 COPY app.py .
 COPY coco_classes.py .
-COPY modules/ ./modules/
+COPY services/ ./services/
+COPY ui/ ./ui/
+COPY core/ ./core/
 
 EXPOSE 8501
 
