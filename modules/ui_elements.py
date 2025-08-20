@@ -32,10 +32,6 @@ def video_source_ui(is_running):
     return source_option, uploaded_file, youtube_url
 
 def sidebar_ui(COCO_CLASSES, is_running, is_live=False):
-    """
-    is_live: якщо True — це точно детектований YouTube live, тому примусово встановлюємо
-             режим 'Live Stream' і блокуємо перемикання на 'Save and Download'.
-    """
     st.header("Settings")
     
     available_models = get_available_models()
@@ -48,11 +44,13 @@ def sidebar_ui(COCO_CLASSES, is_running, is_live=False):
     
     st.subheader("Processing Mode")
     if is_live:
-        # Якщо це детектований live — примусово Live Stream і заборона перемикатися
         st.info("Detected YouTube live — Live Stream mode is enforced for this source.")
-        # Показуємо селектор, але вимкнений і з встановленим Live Stream
         processing_mode = "Live Stream"
         st.radio("Choose how to view the results:", ("Save and Download", "Live Stream"),
+                  help="""
+        **Save and Download**: The entire video is processed and saved as a file. After processing, you can download the video and navigate freely (rewind, fast-forward).
+        **Live Stream**: The video is processed frame by frame and displayed in real-time. This mode is faster for viewing but has no video player controls.
+        """,
                  index=1, disabled=True)
     else:
         processing_mode = st.radio(
@@ -80,15 +78,16 @@ def sidebar_ui(COCO_CLASSES, is_running, is_live=False):
     class_ids = [k for k, v in COCO_CLASSES.items() if v in target_classes]
     
     st.subheader("Detection & Tracking Parameters")
-    detection_confidence = st.slider("Detection Confidence", 0.0, 1.0, 0.4, 0.05, disabled=is_running)
-    iou_threshold = st.slider("Non-Maximum Suppression IOU", 0.0, 1.0, 0.5, 0.05, disabled=is_running)
+    detection_confidence = st.slider("Detection Confidence", 0.0, 1.0, 0.4, 0.05, help="Lower value detects more objects (potentially noise), higher value is more selective.", disabled=st.session_state.get('run_tracking', False))
+    iou_threshold = st.slider("Non-Maximum Suppression IOU", 0.0, 1.0, 0.5, 0.05, help="Controls how much overlapping bounding boxes are suppressed.", disabled=st.session_state.get('run_tracking', False))
     
     st.subheader("ByteTrack Specific Settings")
-    track_activation_threshold = st.slider("Track Activation Threshold", 0.0, 1.0, 0.6, 0.05, disabled=is_running)
-    minimum_matching_threshold = st.slider("Matching Threshold", 0.0, 1.0, 0.9, 0.05, disabled=is_running)
-    lost_track_buffer = st.slider("Lost Track Buffer (frames)", 1, 300, 100, 1, disabled=is_running)
+    track_activation_threshold = st.slider("Track Activation Threshold", 0.0, 1.0, 0.6, 0.05, help="Minimum confidence for a new detection to become a new track.", disabled=st.session_state.get('run_tracking', False))
+    minimum_matching_threshold = st.slider("Matching Threshold", 0.0, 1.0, 0.9, 0.05, help="IOU threshold for matching a new detection with an existing track.", disabled=st.session_state.get('run_tracking', False))
+    lost_track_buffer = st.slider("Lost Track Buffer (frames)", 1, 300, 100, 1, help="Number of frames a track can be 'lost' before being removed. Increase this for better handling of occlusions.", disabled=st.session_state.get('run_tracking', False))
+    
     
     st.subheader("Video Processing")
-    resize_factor = st.slider("Video Resize Factor", 0.1, 1.0, 0.5, 0.1, disabled=is_running)
+    resize_factor = st.slider("Video Resize Factor", 0.1, 1.0, 0.5, 0.1, help="Reduces video size for faster processing. Bounding boxes are scaled back to original size.", disabled=st.session_state.get('run_tracking', False))
     
     return model_name, processing_mode, device, class_ids, detection_confidence, iou_threshold, track_activation_threshold, minimum_matching_threshold, lost_track_buffer, resize_factor
