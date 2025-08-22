@@ -1,0 +1,8 @@
+streamlit
+requests
+websockets
+numpy
+opencv-python
+yt-dlp
+pytubefix
+httpx

@@ -1,327 +1,307 @@
 import streamlit as st
-import os
+import requests
+import json
 import time
+import asyncio
+import websockets
 import cv2
 import numpy as np
-import tempfile
-import io
-import subprocess
+import httpx
 
-from ui.ui_elements import sidebar_ui, video_source_ui
-from core.tracker import ObjectTracker
-from services.youtube_utils import is_youtube_live, download_youtube_video, get_stream_url
+from ui.ui_elements import sidebar_ui, video_source_ui, API_INTERNAL, API_PUBLIC
 from coco_classes import COCO_CLASSES
 
-# --- Page Configuration and Title ---
-st.set_page_config(page_title="Multi-Object Tracking Service (ByteTrack)", layout="wide")
-st.title("🚗🚶‍♂️ Multi-Object Tracking with ByteTrack")
-st.write("Upload a video or provide a YouTube link to start tracking objects!")
+st.set_page_config(page_title="Multi-Object Tracking (ByteTrack)", layout="wide")
+st.title("Multi-Object Tracking with ByteTrack")
 
-# --- Session State Initialization ---
 if "video_source" not in st.session_state:
     st.session_state.video_source = None
 if "source_type" not in st.session_state:
     st.session_state.source_type = None
-if "processed_video_path" not in st.session_state:
-    st.session_state.processed_video_path = None
+if "job_id" not in st.session_state:
+    st.session_state.job_id = None
+if "processing_status" not in st.session_state:
+    st.session_state.processing_status = None
+if "progress" not in st.session_state:
+    st.session_state.progress = 0.0
 if "run_tracking" not in st.session_state:
     st.session_state.run_tracking = False
 if "is_live_detected" not in st.session_state:
     st.session_state.is_live_detected = False
+if "processed_video_url" not in st.session_state:
+    st.session_state.processed_video_url = None
+if "processing_time_seconds" not in st.session_state:
+    st.session_state.processing_time_seconds = None
 
-@st.cache_resource
-def get_tracker_instance(model_name, device, class_ids, detection_confidence, iou_threshold, track_params):
-    model_full_path = os.path.join("models", model_name)
-    return ObjectTracker(
-        model_path=model_full_path, 
-        device=device, 
-        class_ids=class_ids, 
-        confidence_threshold=detection_confidence, 
-        iou_threshold=iou_threshold, 
-        track_params=track_params
-    )
-
-def start_ffmpeg_process(output_path, fps, width, height):
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-f", "rawvideo",
-        "-vcodec", "rawvideo",
-        "-pix_fmt", "bgr24",
-        "-s", f"{width}x{height}",
-        "-r", str(fps),
-        "-i", "-",
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "23",
-        "-pix_fmt", "yuv420p",
-        output_path
-    ]
+async def check_is_live_async(youtube_url: str):
     try:
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    except FileNotFoundError:
-        return None
-    return proc
+        async with httpx.AsyncClient(timeout=None) as client:
+            resp = await client.get(f"{API_INTERNAL}/is_live/", params={"youtube_url": youtube_url})
+            if resp.status_code == 200:
+                return resp.json()
+            else:
+                return {"is_youtube": False, "is_live": False}
+    except httpx.ConnectError:
+        return {"is_youtube": False, "is_live": False, "error": "Connection failed. Please ensure the backend is running."}
+    except httpx.ReadTimeout:
+        return {"is_youtube": False, "is_live": False, "error": "Read timed out. The backend may be busy."}
+    except Exception as e:
+        return {"is_youtube": False, "is_live": False, "error": f"An unexpected error occurred: {e}"}
 
-def process_video(video_source, model_name, device, class_ids, detection_confidence, iou_threshold, track_activation_threshold, minimum_matching_threshold, lost_track_buffer, resize_factor, processing_mode, source_type):
-    if not video_source:
-        st.error("Processing stopped: No video source provided.")
-        st.session_state.run_tracking = False
-        return
-
-    track_params = {
-        'frame_rate': 30, 
-        'track_activation_threshold': track_activation_threshold,
-        'minimum_matching_threshold': minimum_matching_threshold,
-        'lost_track_buffer': lost_track_buffer
-    }
-    
+def start_processing(video_source, params, processing_mode, source_type, is_live_detected):
+    st.session_state.job_id = None 
+    st.session_state.processing_status = None
     try:
-        tracker = get_tracker_instance(model_name, device, class_ids, detection_confidence, iou_threshold, track_params)
-    except FileNotFoundError as e:
-        st.error(e)
-        st.session_state.run_tracking = False
-        return
-        
-    st.success("Model loaded successfully!")
-    
-    cap = None
-    temp_video_path = None
-    is_live_stream = False
-
-    if source_type == "file":
-        unique_id = int(time.time())
-        temp_video_path = os.path.join(tempfile.gettempdir(), f"input_{unique_id}.mp4")
-        with open(temp_video_path, "wb") as f:
-            f.write(video_source.getvalue())
-        cap = cv2.VideoCapture(temp_video_path)
-    
-    elif source_type == "youtube":
-        is_live_stream = is_youtube_live(video_source)
-
-        if is_live_stream:
-            st.info("Detected YouTube live stream — attempting to open stream URL...")
-            stream_url = get_stream_url(video_source)
-            if not stream_url:
-                st.error("Could not resolve a playable stream URL for this YouTube live. Try a different stream or check network/geo restrictions.")
-                st.session_state.run_tracking = False
-                return
-            cap = cv2.VideoCapture(stream_url)
-
-        else:
-            st.info("Downloading YouTube video for processing...")
-            temp_video_path = os.path.join(tempfile.gettempdir(), f"yt_download_{int(time.time())}.mp4")
-            ok = download_youtube_video(video_source, temp_video_path)
-            if not ok:
-                st.error("Could not download YouTube video. This may be due to content restrictions, live-only URLs, or network issues.")
-                st.session_state.run_tracking = False
-                return
-            cap = cv2.VideoCapture(temp_video_path)
-    
-    if not cap or not cap.isOpened():
-        st.error("Error: Could not open video source.")
-        if temp_video_path and os.path.exists(temp_video_path):
-            try:
-                os.remove(temp_video_path)
-            except Exception:
-                pass
-        st.session_state.run_tracking = False
-        return
-
-    original_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    try:
-        fps = float(fps)
-        if fps <= 0 or np.isnan(fps):
-            fps = 30.0
-    except:
-        fps = 30.0
-
-    tracker.tracker.frame_rate = fps
-
-    start_time = time.time()
-    
-    progress_bar_placeholder = None
-    output_path = None
-    ffmpeg_proc = None
-    
-    if processing_mode == "Save and Download":
-        progress_bar_placeholder = st.empty()
-        progress_bar = progress_bar_placeholder.progress(0.0, text="Processing frames...")
-
-        results_dir = "/app/results"
-        if not os.path.exists(results_dir):
-            os.makedirs(results_dir, exist_ok=True)
-        output_path = os.path.join(results_dir, f"output_{int(time.time())}.mp4")
-
-        ffmpeg_proc = start_ffmpeg_process(output_path, fps, original_width, original_height)
-        if ffmpeg_proc is None:
-            st.error("Error: ffmpeg not found in container or cannot be started. Please make sure ffmpeg is installed and supports libx264.")
-            cap.release()
-            if temp_video_path and os.path.exists(temp_video_path):
-                os.remove(temp_video_path)
-            st.session_state.run_tracking = False
-            return
-
-    if processing_mode == "Live Stream":
-        video_placeholder = st.empty()
-    
-    frame_count = 0
-    while st.session_state.run_tracking and cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            if is_live_stream:
-                time.sleep(1.0)
-                continue
-            break
-
-        annotated_frame, _ = tracker.process_frame(frame, resize_factor, COCO_CLASSES)
-        
         if processing_mode == "Save and Download":
-            try:
-                send_frame = np.ascontiguousarray(annotated_frame, dtype=np.uint8)
-                ffmpeg_proc.stdin.write(send_frame.tobytes())
-            except Exception as e:
-                st.error(f"Error while writing frame to ffmpeg stdin: {e}")
-                break
-            if total_frames > 0:
-                frame_count += 1
-                progress = frame_count / total_frames
-                progress_bar.progress(progress, text=f"Processing frames... {frame_count}/{total_frames} ({progress*100:.1f}%)")
+            if source_type == "file":
+                files = {'file': (video_source.name, video_source.getvalue(), 'video/mp4')}
+                data = {'params': json.dumps(params)}
+                resp = requests.post(f"{API_INTERNAL}/track_video/", files=files, data=data, timeout=None)
+            elif source_type == "youtube":
+                if is_live_detected:
+                    st.error("Cannot process and save a live stream. Please select 'Live Stream' mode.")
+                    st.session_state.run_tracking = False
+                    return
+                data = {'youtube_url': video_source, 'params': json.dumps(params)}
+                resp = requests.post(f"{API_INTERNAL}/track_video_yt/", data=data, timeout=None)
+            else:
+                st.error("Invalid source type.")
+                st.session_state.run_tracking = False
+                return
+
+            if resp.status_code == 200:
+                result = resp.json()
+                st.session_state.job_id = result.get("job_id")
+                st.session_state.processing_status = result.get("status")
+                if st.session_state.job_id:
+                    st.success(f"Processing job started with ID: {st.session_state.job_id}")
+                else:
+                    st.error("Failed to start job. No job_id received from the server.")
+                    st.session_state.run_tracking = False
+            else:
+                st.error(f"API Error: {resp.text}")
+                st.session_state.run_tracking = False
         
         elif processing_mode == "Live Stream":
-            _, buffer = cv2.imencode('.jpeg', annotated_frame)
-            video_bytes_io = io.BytesIO(buffer.tobytes())
-            video_placeholder.image(video_bytes_io, channels="BGR", use_container_width=True)
+            if source_type == "youtube":
+                if is_live_detected:
+                    data = {'youtube_url': video_source, 'params': json.dumps(params)}
+                    resp = requests.post(f"{API_INTERNAL}/live_stream/", data=data, timeout=None)
+                else:
+                    data = {'youtube_url': video_source, 'params': json.dumps(params)}
+                    resp = requests.post(f"{API_INTERNAL}/live_stream_yt_file/", data=data, timeout=None)
+            elif source_type == "file":
+                files = {'file': (video_source.name, video_source.getvalue(), 'video/mp4')}
+                data = {'params': json.dumps(params)}
+                resp = requests.post(f"{API_INTERNAL}/start_live_stream_from_file/", files=files, data=data, timeout=None)
+            else:
+                st.error("Invalid source type for live streaming.")
+                st.session_state.run_tracking = False
+                return
+            
+            if resp.status_code == 200:
+                result = resp.json()
+                st.session_state.job_id = result.get("session_id")
+                if st.session_state.job_id:
+                    if source_type == "youtube" and is_live_detected:
+                        st.session_state.processing_status = "live_stream_yt"
+                        st.success("Live stream started")
+                    elif source_type == "youtube" and not is_live_detected:
+                        st.session_state.processing_status = "live_stream_file"
+                        st.success("Live stream simulation started from a YouTube video.")
+                    elif source_type == "file":
+                        st.session_state.processing_status = "live_stream_file"
+                        st.success("Live stream from file started")
+                else:
+                    st.error("Failed to start live stream. No session_id received.")
+                    st.session_state.run_tracking = False
+            else:
+                st.error(f"Failed to start live stream: {resp.text}")
+                st.session_state.run_tracking = False
+    except requests.exceptions.RequestException as e:
+        st.error(f"Failed to connect to FastAPI server: {e}")
+        st.session_state.run_tracking = False
 
-    cap.release()
-    if temp_video_path and os.path.exists(temp_video_path):
-        try:
-            os.remove(temp_video_path)
-        except Exception as e:
-            st.warning(f"Could not remove temporary input file: {e}")
+def poll_job_status():
+    if not st.session_state.job_id:
+        return
+    try:
+        resp = requests.get(f"{API_INTERNAL}/status/{st.session_state.job_id}", timeout=None)
+        if resp.status_code == 200:
+            data = resp.json()
+            st.session_state.processing_status = data.get("status")
+            st.session_state.progress = data.get("progress", 0.0)
+            st.session_state.processed_video_url = data.get("output")
+            st.session_state.processing_time_seconds = data.get("processing_time_seconds")
 
-    if processing_mode == "Save and Download":
-        try:
-            if ffmpeg_proc and ffmpeg_proc.poll() is None:
-                ffmpeg_proc.stdin.close()
-                ffmpeg_proc.communicate()
-            if progress_bar_placeholder:
-                progress_bar_placeholder.empty()
-
-        except Exception as e:
-            st.warning(f"ffmpeg process termination warning: {e}")
-        
-    end_time = time.time()
-    processing_time = end_time - start_time
-    st.session_state.run_tracking = False
-    
-    if processing_mode == "Save and Download":
-        if output_path and os.path.exists(output_path):
-            st.session_state.processed_video_path = output_path
-    
-    st.success(f"Processing finished in {processing_time:.2f} seconds!")
-
+            if st.session_state.processing_status in ("done", "error"):
+                st.session_state.run_tracking = False
+                
+        else:
+            st.error(f"Failed to get job status: {resp.text}")
+            st.session_state.run_tracking = False
+    except Exception as e:
+        st.error(f"Failed to connect to FastAPI server for status: {e}")
+        st.session_state.run_tracking = False
 
 def set_run_tracking():
     st.session_state.run_tracking = True
-    st.session_state.processed_video_path = None
+    st.session_state.processed_video_url = None
+    st.session_state.job_id = None
+    st.session_state.progress = 0.0
 
 def set_stop_tracking():
     st.session_state.run_tracking = False
-    st.session_state.video_source = None
-    st.session_state.source_type = None
     st.session_state.is_live_detected = False
+    st.session_state.job_id = None
+    st.session_state.progress = 0.0
+    st.session_state.processed_video_url = None
+    if st.session_state.job_id and st.session_state.processing_status in ["live_stream_yt", "live_stream_file"]:
+        try:
+            requests.post(f"{API_INTERNAL}/stop_live_stream/{st.session_state.job_id}")
+        except requests.exceptions.RequestException as e:
+            st.warning(f"Could not signal backend to stop stream: {e}")
+    st.cache_data.clear()
+    st.rerun()
 
-# --- UI Layout ---
 source_option, uploaded_file, youtube_url = video_source_ui(st.session_state.run_tracking)
 
-detected_live = False
-if source_option == "Use a YouTube link" and youtube_url:
-    if st.session_state.source_type == "youtube" and st.session_state.video_source == youtube_url:
-        detected_live = st.session_state.is_live_detected
-    else:
-        try:
-            detected_live = is_youtube_live(youtube_url)
-        except Exception:
-            detected_live = False
-        st.session_state.is_live_detected = detected_live
+if source_option == "Use a YouTube link":
+    if youtube_url and st.session_state.video_source != youtube_url:
+        st.session_state.video_source = youtube_url
+        st.session_state.source_type = "youtube"
+        
+        with st.spinner('Checking YouTube URL...'):
+            is_live_resp = asyncio.run(check_is_live_async(youtube_url))
+        
+        if is_live_resp.get("error"):
+            st.error(f"Failed to connect to FastAPI to validate YouTube URL: {is_live_resp.get('error')}")
+            st.session_state.is_live_detected = False
+            st.session_state.video_source = None
+        else:
+            st.session_state.is_live_detected = is_live_resp.get("is_live", False)
+            if not is_live_resp.get("is_youtube", False):
+                st.error("The provided URL is not a valid YouTube video or live stream.")
+                st.session_state.video_source = None
+            
+        st.session_state.processed_video_url = None
+        st.session_state.run_tracking = False
+    elif not youtube_url:
+        st.session_state.is_live_detected = False
+        if st.session_state.source_type == "youtube":
+            st.session_state.source_type = None
+            st.session_state.video_source = None
 else:
     st.session_state.is_live_detected = False
-
-with st.sidebar:
-    (model_name, processing_mode, device, class_ids, 
-     detection_confidence, iou_threshold, track_activation_threshold, 
-     minimum_matching_threshold, lost_track_buffer, resize_factor) = sidebar_ui(COCO_CLASSES, st.session_state.run_tracking, is_live=st.session_state.is_live_detected)
-
-if source_option == "Upload a video file" and uploaded_file:
-    if st.session_state.source_type != "file" or (st.session_state.video_source and st.session_state.video_source.getvalue() != uploaded_file.getvalue()):
+    
+if source_option == "Upload a video file":
+    if uploaded_file and (st.session_state.source_type != "file" or st.session_state.video_source != uploaded_file):
         st.session_state.video_source = uploaded_file
         st.session_state.source_type = "file"
-        st.session_state.processed_video_path = None
+        st.session_state.processed_video_url = None
         st.session_state.run_tracking = False
-        st.session_state.is_live_detected = False
-    
-    if not st.session_state.run_tracking:
-        st.video(st.session_state.video_source, format='video/mp4')
-        st.button("Start Tracking", on_click=set_run_tracking, key="start_tracking_file")
-    else:
-        st.button("⏹️ Stop", on_click=set_stop_tracking, key="stop_tracking_file")
+    elif not uploaded_file and st.session_state.source_type == "file":
+        st.session_state.source_type = None
+        st.session_state.video_source = None
 
-elif source_option == "Use a YouTube link":
-    if youtube_url:
-        if st.session_state.source_type != "youtube" or st.session_state.video_source != youtube_url:
-            st.session_state.video_source = youtube_url
-            st.session_state.source_type = "youtube"
-            st.session_state.processed_video_path = None
-            st.session_state.run_tracking = False
-        
-        if st.session_state.is_live_detected:
-            st.info("This is a live stream. It will be processed in 'Live Stream' mode.")
-            st.write("Live Stream mode is enforced for this source.")
-        
-        if not st.session_state.run_tracking:
-            st.button("Start Tracking", on_click=set_run_tracking, key="start_tracking_yt")
-        else:
-            st.button("⏹️ Stop", on_click=set_stop_tracking, key="stop_tracking_yt")
-    else:
-        st.info("Please enter a YouTube URL.")
-else:
-    st.info("Please select a video source to begin.")
-
-if st.session_state.run_tracking and st.session_state.video_source:
-    process_video(
-        st.session_state.video_source,
-        model_name,
-        device,
-        class_ids,
-        detection_confidence,
-        iou_threshold,
-        track_activation_threshold,
-        minimum_matching_threshold,
-        lost_track_buffer,
-        resize_factor,
-        processing_mode,
-        st.session_state.source_type
+with st.sidebar:
+    model_name, processing_mode, device, class_ids, detection_confidence, iou_threshold, track_activation_threshold, minimum_matching_threshold, lost_track_buffer, resize_factor = sidebar_ui(
+        COCO_CLASSES, 
+        st.session_state.run_tracking, 
+        is_live=st.session_state.is_live_detected
     )
+    params = {
+        "model_name": model_name,
+        "device": device,
+        "class_names": class_ids,
+        "detection_confidence": detection_confidence,
+        "iou_threshold": iou_threshold,
+        "track_activation_threshold": track_activation_threshold,
+        "minimum_matching_threshold": minimum_matching_threshold,
+        "lost_track_buffer": lost_track_buffer,
+        "resize_factor": resize_factor
+    }
 
-if not st.session_state.run_tracking and st.session_state.processed_video_path and os.path.exists(st.session_state.processed_video_path):
+col1, col2 = st.columns([2,1])
+
+with col1:
+    if st.session_state.run_tracking:
+        st.button("Stop", on_click=set_stop_tracking)
+    else:
+        if st.session_state.video_source:
+            if st.session_state.source_type == "file":
+                st.video(st.session_state.video_source, format='video/mp4')
+                st.button("Start Tracking", on_click=set_run_tracking, key="start_tracking_file")
+            elif st.session_state.source_type == "youtube":
+                st.button("Start Tracking", on_click=set_run_tracking, key="start_tracking_yt")
+        else:
+            st.info("Please select a video source to begin.")
+
+if st.session_state.run_tracking and st.session_state.job_id is None and st.session_state.video_source:
+    start_processing(st.session_state.video_source, params, processing_mode, st.session_state.source_type, st.session_state.is_live_detected)
+    st.rerun() 
+
+if st.session_state.job_id and st.session_state.processing_status not in ["live_stream_yt", "live_stream_file", "done", "error"]:
+    poll_job_status()
+    st.info("Processing frames on the server. This may take a while...")
+    st.progress(st.session_state.progress)
+    time.sleep(1)
+    st.rerun()
+
+if st.session_state.job_id and st.session_state.processing_status == "done":
     st.subheader("Results")
+    video_data = None
     try:
-        with open(st.session_state.processed_video_path, "rb") as f:
-            video_bytes = f.read()
-        st.video(video_bytes, format='video/mp4')
-        st.success("Processing finished and previous results are displayed.")
+        r = requests.get(f"{API_INTERNAL}/get_video/{st.session_state.processed_video_url}", timeout=None)
+        if r.status_code == 200:
+            video_data = r.content
+            st.success(f"Processing finished in {st.session_state.processing_time_seconds:.2f} seconds!")
+        else:
+            st.warning("Processed video not available for download yet.")
+            st.error(f"Backend responded with status code {r.status_code}: {r.text}")
+    except requests.exceptions.RequestException as e:
+        st.warning(f"Could not retrieve video from backend. Error: {e}")
+
+    if video_data:
+        st.video(video_data, format='video/mp4')
         st.download_button(
             label="📥 Download Processed Video",
-            data=video_bytes,
-            file_name=os.path.basename(st.session_state.processed_video_path),
-            mime="video/mp4",
-            key="download_button_result",
-            help="Click to download the video with tracking annotations."
+            data=video_data,
+            file_name=st.session_state.processed_video_url,
+            mime="video/mp4"
         )
-    except FileNotFoundError:
-        st.error("Processed video not found. Please re-run the tracking.")
-        st.session_state.processed_video_path = None
+    else:
+        st.error("Failed to load processed video.")
+        st.session_state.processed_video_url = None
+
+if st.session_state.processing_status in ["live_stream_yt", "live_stream_file"]:
+    placeholder = st.empty()
+    ws_url = ""
+    if st.session_state.job_id:
+        if st.session_state.processing_status == "live_stream_yt":
+            ws_url = f"ws://fastapi:8000/ws/{st.session_state.job_id}"
+        elif st.session_state.processing_status == "live_stream_file":
+            ws_url = f"ws://fastapi:8000/ws_local/{st.session_state.job_id}"
+        
+        async def run_ws():
+            try:
+                async with websockets.connect(ws_url, open_timeout=30) as websocket:
+                    while st.session_state.run_tracking:
+                        try:
+                            frame_bytes = await websocket.recv()
+                            np_arr = np.frombuffer(frame_bytes, np.uint8)
+                            frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                            if frame is not None:
+                                placeholder.image(frame, channels="BGR", use_container_width=True)
+                        except websockets.exceptions.ConnectionClosed:
+                            st.error("WebSocket connection closed by the server.")
+                            break
+                        except Exception as e:
+                            st.error(f"Error during WebSocket communication: {e}")
+                            break
+            except Exception as e:
+                st.error(f"Could not connect to WebSocket server: {e}")
+            finally:
+                set_stop_tracking() 
+        
+        asyncio.run(run_ws())

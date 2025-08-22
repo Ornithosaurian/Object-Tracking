@@ -1,14 +1,32 @@
 version: '3.8'
 
 services:
-  app:
-    build: .
-    container_name: object_tracker
+  streamlit:
+    build: 
+      context: .
+      dockerfile: ./ui/Dockerfile
+    container_name: streamlit_app
     ports:
       - "8501:8501"
     volumes:
-      - ./models:/app/models
       - ./results:/app/results
+      - ./models:/app/models
+    environment:
+      - API_INTERNAL_URL=http://fastapi:8000
+      - API_PUBLIC_URL=http://localhost:8000
+    depends_on:
+      - fastapi
+
+  fastapi:
+    build:
+      context: .
+      dockerfile: ./api/Dockerfile
+    container_name: fastapi_app
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/app/models
+      - ./results:/app/results 
     deploy:
       resources:
         reservations:

@@ -3,6 +3,7 @@ import glob
 import shutil
 import subprocess
 import logging
+import requests
 import yt_dlp
 from pytubefix import YouTube as PytubeYouTube
 
@@ -51,29 +52,31 @@ def _remux_to_mp4_if_needed(src_path, dst_path):
         logger.exception("Could not move downloaded file: %s", e)
         return False
 
-def is_youtube_live(url, timeout=10):
-    if yt_dlp is None:
-        logger.warning("yt_dlp not installed; is_youtube_live returns False")
+def is_youtube_live(url):
+    """
+    Checks if a given YouTube URL corresponds to a live stream.
+    
+    This function uses yt-dlp to extract video information without downloading it.
+    It returns True if the video is live, and False otherwise.
+    """
+    try:
+        ydl_opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'skip_download': True,
+            'force_generic_extractor': True,
+            'extract_flat': 'True',
+            'no_check_certificate': True,
+            'geo_bypass': True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if info:
+                is_live = info.get('is_live', False) or info.get('live_status') == 'is_live'
+                return is_live
+    except Exception as e:
+        logger.error(f"Error checking live status for {url}: {e}")
         return False
-
-    extractor_variants = [
-        {'extractor_args': {'youtube': 'player_client=android,web'}},
-        {'extractor_args': {'youtube': 'player_client=web'}},
-        {'extractor_args': {'youtube': 'player_client=android'}},
-    ]
-
-    for extra in extractor_variants:
-        opts = COMMON_YDL_OPTS_BASE.copy()
-        opts.update(extra)
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                if not info:
-                    continue
-                return bool(info.get('is_live', False) or info.get('live_status') == 'is_live')
-        except Exception as e:
-            logger.debug("is_youtube_live attempt failed with extractor_args=%s: %s", extra.get('extractor_args'), e)
-            continue
     return False
 
 def get_stream_url(url):

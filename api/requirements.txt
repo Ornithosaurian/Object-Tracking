@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+pydantic
+python-multipart
+opencv-python
+numpy
+ultralytics
+supervision
+websockets
+yt-dlp
+pytubefix
